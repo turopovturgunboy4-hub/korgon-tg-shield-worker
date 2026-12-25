@@ -1,5 +1,5 @@
-const http = require("http");
-const crypto = require("crypto");
+import http from "http";
+import crypto from "crypto";
 
 const PORT = process.env.PORT || 3000;
 const WORKER_SECRET_KEY = process.env.WORKER_SECRET_KEY || "";
@@ -25,7 +25,7 @@ function readBody(req) {
       if (!data) return resolve({});
       try {
         resolve(JSON.parse(data));
-      } catch (err) {
+      } catch {
         reject(new Error("Invalid JSON"));
       }
     });
@@ -35,7 +35,9 @@ function readBody(req) {
 
 function isAuthorized(req) {
   if (!WORKER_SECRET_KEY) return true;
-  const headerKey = req.headers["x-worker-key"] || req.headers["authorization"]?.replace(/^Bearer\s+/i, "");
+  const headerKey =
+    req.headers["x-worker-key"] ||
+    req.headers["authorization"]?.replace(/^Bearer\s+/i, "");
   if (!headerKey) return false;
   const a = Buffer.from(String(headerKey));
   const b = Buffer.from(String(WORKER_SECRET_KEY));
