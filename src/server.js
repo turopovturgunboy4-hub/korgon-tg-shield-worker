@@ -1,8 +1,14 @@
 import http from "http";
 import crypto from "crypto";
+import { TelegramClient } from "telegram";
+import { StringSession } from "telegram/sessions/index.js";
+import { NewMessage } from "telegram/events/index.js";
 
 const PORT = process.env.PORT || 3000;
 const WORKER_SECRET_KEY = process.env.WORKER_SECRET_KEY || "";
+const TG_API_ID = Number(process.env.TG_API_ID || 0);
+const TG_API_HASH = process.env.TG_API_HASH || "";
+const BACKEND_WEBHOOK_URL = process.env.BACKEND_WEBHOOK_URL || "";
 
 const activeSessions = new Map();
 
@@ -45,6 +51,88 @@ function isAuthorized(req) {
   return crypto.timingSafeEqual(a, b);
 }
 
+async function sendAlertWebhook(payload) {
+  if (!BACKEND_WEBHOOK_URL) {
+    console.log("[ALERT - webhook yo'q]", JSON.stringify(payload));
+    return;
+  }
+  try {
+    await fetch(BACKEND_WEBHOOK_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-worker-key": WORKER_SECRET_KEY,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    console.error("[Webhook xato]", err.message);
+  }
+}
+
+function matchRule(text, rules) {
+  const lower = String(text || "").toLowerCase();
+  for (const rule of rules) {
+    const keyword = typeof rule === "string" ? rule : rule?.keyword;
+    if (keyword && lower.includes(String(keyword).toLowerCase())) {
+      return rule;
+    }
+  }
+  return null;
+}
+
+async function startMtprotoSession(userId, sessionString, alertRules) {
+  const existing = activeSessions.get(userId);
+  if (existing?.client) {
+    try {
+      await existing.client.disconnect();
+    } catch {}
+  }
+
+  const meta = {
+    updatedAt: new Date().toISOString(),
+    hasSessionString: Boolean(sessionString),
+    alertRules,
+    connected: false,
+  };
+
+  if (!sessionString || !TG_API_ID || !TG_API_HASH) {
+    activeSessions.set(userId, { client: null, meta });
+    return meta;
+  }
+
+  const client = new TelegramClient(
+    new StringSession(sessionString),
+    TG_API_ID,
+    TG_API_HASH,
+    { connectionRetries: 5 }
+  );
+
+  await client.connect();
+  meta.connected = true;
+
+  client.addEventHandler(async (event) => {
+    const message = event.message;
+    const text = message?.message || "";
+    if (!text) return;
+
+    const hit = matchRule(text, alertRules);
+    if (!hit) return;
+
+    await sendAlertWebhook({
+      userId,
+      matchedRule: hit,
+      text: text.slice(0, 1000),
+      chatId: String(message.chatId || ""),
+      messageId: message.id,
+      timestamp: new Date().toISOString(),
+    });
+  }, new NewMessage({}));
+
+  activeSessions.set(userId, { client, meta });
+  return meta;
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
@@ -54,6 +142,7 @@ const server = http.createServer(async (req, res) => {
       service: "korgon-tg-shield-worker",
       activeSessions: activeSessions.size,
       uptimeSec: Math.floor(process.uptime()),
+      mtprotoConfigured: Boolean(TG_API_ID && TG_API_HASH),
     });
   }
 
@@ -63,9 +152,9 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "GET" && url.pathname === "/sessions") {
     return sendJson(res, 200, {
-      sessions: Array.from(activeSessions.entries()).map(([userId, meta]) => ({
+      sessions: Array.from(activeSessions.entries()).map(([userId, entry]) => ({
         userId,
-        ...meta,
+        ...entry.meta,
       })),
     });
   }
@@ -77,23 +166,18 @@ const server = http.createServer(async (req, res) => {
       if (!userId) {
         return sendJson(res, 400, { error: "userId is required" });
       }
-      const record = {
-        updatedAt: new Date().toISOString(),
-        hasSessionString: Boolean(body.sessionString),
-        alertRules: Array.isArray(body.alertRules) ? body.alertRules : [],
-      };
-      activeSessions.set(userId, record);
-      return sendJson(res, 200, { ok: true, userId, ...record });
+      const alertRules = Array.isArray(body.alertRules) ? body.alertRules : [];
+      const meta = await startMtprotoSession(userId, body.sessionString || "", alertRules);
+      return sendJson(res, 200, { ok: true, userId, ...meta });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }
   }
 
   if (req.method === "POST" && url.pathname === "/webhook/test") {
-    const target = process.env.BACKEND_WEBHOOK_URL;
     return sendJson(res, 200, {
       ok: true,
-      webhookConfigured: Boolean(target),
+      webhookConfigured: Boolean(BACKEND_WEBHOOK_URL),
       timestamp: new Date().toISOString(),
     });
   }
